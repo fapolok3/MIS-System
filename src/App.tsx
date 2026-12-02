@@ -283,8 +283,24 @@ export const reconcileSimsWithDevices = (sourceSims: SIMItem[], currentDevices: 
   return reconciled;
 };
 
+const AUTH_SESSION_STORAGE_KEY = 'bbl_dm_auth_session';
+
+const hasStoredAuthSession = (): boolean => {
+  if (typeof window === 'undefined') return false;
+  try {
+    const raw =
+      localStorage.getItem(AUTH_SESSION_STORAGE_KEY) ||
+      sessionStorage.getItem(AUTH_SESSION_STORAGE_KEY);
+    if (!raw) return false;
+    const parsed = JSON.parse(raw);
+    return Boolean(parsed && parsed.loggedIn === true && parsed.email);
+  } catch {
+    return false;
+  }
+};
+
 export default function App() {
-  const [isLoggedIn, setIsLoggedIn] = useState(false);
+  const [isLoggedIn, setIsLoggedIn] = useState<boolean>(() => hasStoredAuthSession());
   const [isSidebarOpen, setIsSidebarOpen] = useState(true);
   const [activeTab, setActiveTab] = useState<TabType>(() => {
     if (typeof window !== 'undefined') {
@@ -2241,10 +2257,49 @@ export default function App() {
     }
   };
 
+  const handleLoginSuccess = (authInfo?: {
+    email: string;
+    role?: string;
+    rememberMe?: boolean;
+  }) => {
+    if (typeof window !== 'undefined') {
+      const sessionPayload = JSON.stringify({
+        loggedIn: true,
+        email: authInfo?.email || 'admin',
+        role: authInfo?.role || 'admin',
+        loggedInAt: new Date().toISOString(),
+      });
+      try {
+        sessionStorage.setItem(AUTH_SESSION_STORAGE_KEY, sessionPayload);
+        if (authInfo?.rememberMe !== false) {
+          localStorage.setItem(AUTH_SESSION_STORAGE_KEY, sessionPayload);
+        } else {
+          localStorage.removeItem(AUTH_SESSION_STORAGE_KEY);
+        }
+      } catch (e) {
+        console.warn('Auth session storage error', e);
+      }
+    }
+    setIsLoggedIn(true);
+  };
+
+  const handleLogout = () => {
+    if (typeof window !== 'undefined') {
+      try {
+        localStorage.removeItem(AUTH_SESSION_STORAGE_KEY);
+        sessionStorage.removeItem(AUTH_SESSION_STORAGE_KEY);
+      } catch (e) {
+        console.warn('Auth session clear error', e);
+      }
+    }
+    removeCurrentLiveSession();
+    setIsLoggedIn(false);
+  };
+
   if (!isLoggedIn) {
     return (
       <LoginModal
-        onLoginSuccess={() => setIsLoggedIn(true)}
+        onLoginSuccess={handleLoginSuccess}
         appName={appSettings.appName}
         appLogo={appSettings.appLogo}
         tagline={appSettings.tagline}
@@ -2266,7 +2321,7 @@ export default function App() {
         sims={sims}
         categoryGroups={categoryGroups}
         onNavigateToResult={handleNavigateFromSearch}
-        onLogout={() => setIsLoggedIn(false)}
+        onLogout={handleLogout}
       />
 
       {/* Main Layout Area */}

@@ -13,7 +13,7 @@ import { verifySupabaseCredentials } from '../lib/supabase';
 import { recordSystemAccessLog } from '../utils/systemLogger';
 
 interface LoginModalProps {
-  onLoginSuccess: () => void;
+  onLoginSuccess: (authInfo?: { email: string; role?: string; rememberMe?: boolean }) => void;
   appName?: string;
   appLogo?: string;
   tagline?: string;
@@ -46,7 +46,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({
     if (res.success) {
       // Record access log with IP, Location & Laptop profile
       recordSystemAccessLog(email, 'User Login').catch((e) => console.warn(e));
-      onLoginSuccess();
+      onLoginSuccess({ email: email.trim(), role: res.role || 'admin', rememberMe });
     } else {
       setErrorMsg(res.message || 'Invalid credentials. Please verify and try again.');
     }
