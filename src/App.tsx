@@ -82,6 +82,7 @@ import {
   insertSupabaseServiceTicket,
   deleteSupabaseServiceTicket,
   bulkDeleteSupabaseServiceTickets,
+  syncLocal2FAToCloudIfMissing,
 } from './lib/supabase';
 
 import { Header } from './components/Header';
@@ -317,6 +318,12 @@ export default function App() {
   const [isLoggedIn, setIsLoggedIn] = useState<boolean>(() => hasStoredAuthSession());
   const [currentUserEmail, setCurrentUserEmail] = useState<string>(() => getStoredAuthEmail());
   const [isSidebarOpen, setIsSidebarOpen] = useState(true);
+
+  useEffect(() => {
+    if (isLoggedIn && currentUserEmail) {
+      syncLocal2FAToCloudIfMissing(currentUserEmail).catch(() => {});
+    }
+  }, [isLoggedIn, currentUserEmail]);
   const [activeTab, setActiveTab] = useState<TabType>(() => {
     if (typeof window !== 'undefined') {
       return pathToTab(window.location.pathname);

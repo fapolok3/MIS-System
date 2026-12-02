@@ -953,6 +953,13 @@ export async function saveSupabaseSystemOptions(options: SystemOptions): Promise
 // USER CREDENTIALS & AUTH
 // -------------------------------------------------------------
 const LOCAL_2FA_PREFIX = 'bbl_dm_2fa_';
+const USER_2FA_REGISTRY_ID = 'user_2fa_registry';
+
+interface Cloud2FAEntry {
+  totpEnabled: boolean;
+  totpSecret: string | null;
+  updatedAt?: string;
+}
 
 function getLocal2FAKey(email: string): string {
   return `${LOCAL_2FA_PREFIX}${email.trim().toLowerCase()}`;
@@ -996,6 +1003,108 @@ function clearLocalUser2FA(email: string): void {
   }
 }
 
+async function fetchCloud2FARegistry(): Promise<{
+  ok: boolean;
+  map: Record<string, Cloud2FAEntry>;
+}> {
+  try {
+    const { data, error } = await supabase
+      .from('system_options')
+      .select('options')
+      .eq('id', USER_2FA_REGISTRY_ID)
+      .maybeSingle();
+
+    if (error) {
+      return { ok: false, map: {} };
+    }
+
+    if (data && data.options && typeof data.options === 'object' && !Array.isArray(data.options)) {
+      return { ok: true, map: data.options as Record<string, Cloud2FAEntry> };
+    }
+
+    return { ok: true, map: {} };
+  } catch {
+    return { ok: false, map: {} };
+  }
+}
+
+async function upsertCloud2FARegistryEntry(
+  email: string,
+  entry: Cloud2FAEntry
+): Promise<boolean> {
+  const emailKey = email.trim().toLowerCase();
+  if (!emailKey) return false;
+
+  try {
+    const current = await fetchCloud2FARegistry();
+    const nextMap: Record<string, Cloud2FAEntry> = {
+      ...(current.map || {}),
+      [emailKey]: entry,
+    };
+
+    const { error } = await supabase.from('system_options').upsert(
+      [
+        {
+          id: USER_2FA_REGISTRY_ID,
+          options: nextMap,
+          updated_at: new Date().toISOString(),
+        },
+      ],
+      { onConflict: 'id' }
+    );
+
+    return !error;
+  } catch {
+    return false;
+  }
+}
+
+async function resolveUser2FAFromCloudOrLocal(
+  email: string,
+  userRow?: { totp_enabled?: boolean; totp_secret?: string | null }
+): Promise<{ totpEnabled: boolean; totpSecret: string | null; syncedFromCloud: boolean }> {
+  const cleanEmail = email.trim();
+  const emailKey = cleanEmail.toLowerCase();
+
+  // 1. Authoritative check: user_credentials columns (if populated)
+  if (userRow && 'totp_enabled' in userRow && userRow.totp_enabled && userRow.totp_secret) {
+    const secret = String(userRow.totp_secret);
+    setLocalUser2FA(cleanEmail, secret);
+    return { totpEnabled: true, totpSecret: secret, syncedFromCloud: true };
+  }
+
+  // 2. Resilient cloud check: system_options user_2fa_registry (works on all laptops without SQL alteration)
+  const registry = await fetchCloud2FARegistry();
+  if (registry.ok) {
+    const entry = registry.map[emailKey];
+    if (entry) {
+      if (entry.totpEnabled && entry.totpSecret) {
+        setLocalUser2FA(cleanEmail, entry.totpSecret);
+        return { totpEnabled: true, totpSecret: entry.totpSecret, syncedFromCloud: true };
+      }
+      // Explicitly reset in cloud
+      clearLocalUser2FA(cleanEmail);
+      return { totpEnabled: false, totpSecret: null, syncedFromCloud: true };
+    }
+  }
+
+  // 3. Local fallback (and if present, auto-sync to cloud so other laptops inherit it)
+  const local = getLocalUser2FA(cleanEmail);
+  if (local.totpEnabled && local.totpSecret && registry.ok) {
+    upsertCloud2FARegistryEntry(cleanEmail, {
+      totpEnabled: true,
+      totpSecret: local.totpSecret,
+      updatedAt: new Date().toISOString(),
+    }).catch(() => {});
+  }
+
+  return {
+    totpEnabled: local.totpEnabled,
+    totpSecret: local.totpSecret,
+    syncedFromCloud: registry.ok,
+  };
+}
+
 export interface VerifyCredentialsResult {
   success: boolean;
   message?: string;
@@ -1033,14 +1142,14 @@ export async function verifySupabaseCredentials(
 
     if (!userRow) {
       // Fallback if table is empty or not yet seeded
-      if (cleanEmail === 'admin@local.com' && passwordInput === 'admin123') {
-        const local2fa = getLocalUser2FA(cleanEmail);
+      if (cleanEmail.toLowerCase() === 'admin@local.com' && passwordInput === 'admin123') {
+        const twoFa = await resolveUser2FAFromCloudOrLocal('admin@local.com');
         return {
           success: true,
-          email: cleanEmail,
+          email: 'admin@local.com',
           role: 'admin',
-          totpEnabled: local2fa.totpEnabled,
-          totpSecret: local2fa.totpSecret,
+          totpEnabled: twoFa.totpEnabled,
+          totpSecret: twoFa.totpSecret,
         };
       }
       return { success: false, message: 'Invalid email or user not found in database.' };
@@ -1048,43 +1157,30 @@ export async function verifySupabaseCredentials(
 
     if (userRow.password === passwordInput) {
       const resolvedEmail = (userRow.email || cleanEmail).trim();
-      if (hasTotpColumns && 'totp_enabled' in userRow) {
-        const enabled = Boolean(userRow.totp_enabled && userRow.totp_secret);
-        const secret = enabled ? String(userRow.totp_secret) : null;
-        if (enabled && secret) {
-          setLocalUser2FA(resolvedEmail, secret);
-        } else {
-          clearLocalUser2FA(resolvedEmail);
-        }
-        return {
-          success: true,
-          email: resolvedEmail,
-          role: userRow.role || 'admin',
-          totpEnabled: enabled,
-          totpSecret: secret,
-        };
-      }
+      const twoFa = await resolveUser2FAFromCloudOrLocal(
+        resolvedEmail,
+        hasTotpColumns ? userRow : undefined
+      );
 
-      const local2fa = getLocalUser2FA(resolvedEmail);
       return {
         success: true,
         email: resolvedEmail,
         role: userRow.role || 'admin',
-        totpEnabled: local2fa.totpEnabled,
-        totpSecret: local2fa.totpSecret,
+        totpEnabled: twoFa.totpEnabled,
+        totpSecret: twoFa.totpSecret,
       };
     }
 
     return { success: false, message: 'Incorrect password. Please try again.' };
   } catch {
-    if (cleanEmail === 'admin@local.com' && passwordInput === 'admin123') {
-      const local2fa = getLocalUser2FA(cleanEmail);
+    if (cleanEmail.toLowerCase() === 'admin@local.com' && passwordInput === 'admin123') {
+      const twoFa = await resolveUser2FAFromCloudOrLocal('admin@local.com');
       return {
         success: true,
-        email: cleanEmail,
+        email: 'admin@local.com',
         role: 'admin',
-        totpEnabled: local2fa.totpEnabled,
-        totpSecret: local2fa.totpSecret,
+        totpEnabled: twoFa.totpEnabled,
+        totpSecret: twoFa.totpSecret,
       };
     }
     return { success: false, message: 'Connection error during authentication.' };
@@ -1099,6 +1195,7 @@ export async function fetchUser2FAStatus(
     return { totpEnabled: false, totpSecret: null, syncedFromCloud: false };
   }
 
+  let userRow: any = undefined;
   try {
     const { data, error } = await supabase
       .from('user_credentials')
@@ -1107,21 +1204,28 @@ export async function fetchUser2FAStatus(
       .maybeSingle();
 
     if (!error && data && 'totp_enabled' in data) {
-      const enabled = Boolean(data.totp_enabled && data.totp_secret);
-      const secret = enabled ? String(data.totp_secret) : null;
-      if (enabled && secret) {
-        setLocalUser2FA(cleanEmail, secret);
-      } else {
-        clearLocalUser2FA(cleanEmail);
-      }
-      return { totpEnabled: enabled, totpSecret: secret, syncedFromCloud: true };
+      userRow = data;
     }
   } catch {
-    // Fallback to local
+    // Ignore and check cloud registry
   }
 
+  return resolveUser2FAFromCloudOrLocal(cleanEmail, userRow);
+}
+
+export async function syncLocal2FAToCloudIfMissing(email: string): Promise<void> {
+  const cleanEmail = email.trim();
+  if (!cleanEmail) return;
   const local = getLocalUser2FA(cleanEmail);
-  return { ...local, syncedFromCloud: false };
+  if (!local.totpEnabled || !local.totpSecret) return;
+
+  const registry = await fetchCloud2FARegistry();
+  if (!registry.ok) return;
+
+  const existing = registry.map[cleanEmail.toLowerCase()];
+  if (!existing) {
+    await saveUser2FASecret(cleanEmail, local.totpSecret);
+  }
 }
 
 export async function saveUser2FASecret(
@@ -1129,30 +1233,40 @@ export async function saveUser2FASecret(
   totpSecret: string
 ): Promise<{ success: boolean; savedToCloud: boolean }> {
   const cleanEmail = email.trim();
-  if (!cleanEmail || !totpSecret.trim()) {
+  const cleanSecret = totpSecret.trim();
+  if (!cleanEmail || !cleanSecret) {
     return { success: false, savedToCloud: false };
   }
 
-  setLocalUser2FA(cleanEmail, totpSecret.trim());
+  setLocalUser2FA(cleanEmail, cleanSecret);
 
-  try {
-    const { data, error } = await supabase
-      .from('user_credentials')
-      .update({
-        totp_secret: totpSecret.trim(),
-        totp_enabled: true,
-      })
-      .eq('email', cleanEmail)
-      .select('email');
+  const [registrySaved, userTableSaved] = await Promise.all([
+    upsertCloud2FARegistryEntry(cleanEmail, {
+      totpEnabled: true,
+      totpSecret: cleanSecret,
+      updatedAt: new Date().toISOString(),
+    }),
+    (async () => {
+      try {
+        const { data, error } = await supabase
+          .from('user_credentials')
+          .update({
+            totp_secret: cleanSecret,
+            totp_enabled: true,
+          })
+          .eq('email', cleanEmail)
+          .select('email');
+        return !error && Array.isArray(data) && data.length > 0;
+      } catch {
+        return false;
+      }
+    })(),
+  ]);
 
-    if (!error && Array.isArray(data) && data.length > 0) {
-      return { success: true, savedToCloud: true };
-    }
-
-    return { success: true, savedToCloud: false };
-  } catch {
-    return { success: true, savedToCloud: false };
-  }
+  return {
+    success: true,
+    savedToCloud: registrySaved || userTableSaved,
+  };
 }
 
 export async function disableUser2FA(
@@ -1165,24 +1279,33 @@ export async function disableUser2FA(
 
   clearLocalUser2FA(cleanEmail);
 
-  try {
-    const { data, error } = await supabase
-      .from('user_credentials')
-      .update({
-        totp_secret: null,
-        totp_enabled: false,
-      })
-      .eq('email', cleanEmail)
-      .select('email');
+  const [registrySaved, userTableSaved] = await Promise.all([
+    upsertCloud2FARegistryEntry(cleanEmail, {
+      totpEnabled: false,
+      totpSecret: null,
+      updatedAt: new Date().toISOString(),
+    }),
+    (async () => {
+      try {
+        const { data, error } = await supabase
+          .from('user_credentials')
+          .update({
+            totp_secret: null,
+            totp_enabled: false,
+          })
+          .eq('email', cleanEmail)
+          .select('email');
+        return !error && Array.isArray(data) && data.length > 0;
+      } catch {
+        return false;
+      }
+    })(),
+  ]);
 
-    if (!error && Array.isArray(data) && data.length > 0) {
-      return { success: true, savedToCloud: true };
-    }
-
-    return { success: true, savedToCloud: false };
-  } catch {
-    return { success: true, savedToCloud: false };
-  }
+  return {
+    success: true,
+    savedToCloud: registrySaved || userTableSaved,
+  };
 }
 
 export async function fetchAllUserCredentials(): Promise<DbUserCredential[]> {
