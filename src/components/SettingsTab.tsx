@@ -45,6 +45,8 @@ import {
   Wrench,
   CreditCard,
   MapPin,
+  Copy,
+  KeyRound,
 } from 'lucide-react';
 import { CategoryGroup, SystemOptions, AppSettings } from '../types';
 import { ConfirmModal } from './Modals/ConfirmModal';
@@ -54,7 +56,17 @@ import {
   saveSupabaseSystemOptions,
   saveSupabaseAppSettings,
   defaultAppSettings,
+  fetchUser2FAStatus,
+  saveUser2FASecret,
+  disableUser2FA,
 } from '../lib/supabase';
+import {
+  generateTotpSecret,
+  buildOtpAuthUri,
+  generateTotpQrDataUrl,
+  verifyTotpCode,
+  formatTotpSecretForDisplay,
+} from '../utils/totp';
 
 interface SettingsTabProps {
   categoryGroups: CategoryGroup[];
@@ -68,6 +80,7 @@ interface SettingsTabProps {
   onToggleModule?: (moduleId: string) => void;
   onSaveHiddenModules?: (hiddenModules: string[]) => Promise<void> | void;
   onResetModules?: () => void;
+  currentUserEmail?: string;
 }
 
 export const SettingsTab: React.FC<SettingsTabProps> = ({
@@ -82,6 +95,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   onToggleModule,
   onSaveHiddenModules,
   onResetModules,
+  currentUserEmail = '',
 }) => {
   // Module Controller State (Password Protected with Iamfapolok@1)
   const [isModuleControllerUnlocked, setIsModuleControllerUnlocked] = useState(false);
@@ -320,6 +334,93 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   const [optionFilterTab, setOptionFilterTab] = useState<ModuleFilterTab>('ALL');
 
   const [toastMsg, setToastMsg] = useState<string | null>(null);
+
+  // Google Authenticator (2FA) State
+  const resolved2FAEmail = currentUserEmail || 'admin@local.com';
+  const [twoFAEnabled, setTwoFAEnabled] = useState(false);
+  const [twoFACloudSynced, setTwoFACloudSynced] = useState(false);
+  const [isLoading2FA, setIsLoading2FA] = useState(true);
+  const [pending2FASecret, setPending2FASecret] = useState('');
+  const [pending2FAQrUrl, setPending2FAQrUrl] = useState('');
+  const [verify2FACodeInput, setVerify2FACodeInput] = useState('');
+  const [twoFAError, setTwoFAError] = useState('');
+  const [copied2FASecret, setCopied2FASecret] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    const load2FA = async () => {
+      setIsLoading2FA(true);
+      const status = await fetchUser2FAStatus(resolved2FAEmail);
+      if (active) {
+        setTwoFAEnabled(status.totpEnabled);
+        setTwoFACloudSynced(status.syncedFromCloud);
+        setIsLoading2FA(false);
+      }
+    };
+    load2FA();
+    return () => {
+      active = false;
+    };
+  }, [resolved2FAEmail]);
+
+  const handleStart2FASetup = async () => {
+    setTwoFAError('');
+    setVerify2FACodeInput('');
+    const newSecret = generateTotpSecret();
+    const uri = buildOtpAuthUri({
+      secret: newSecret,
+      accountEmail: resolved2FAEmail,
+      issuer: appSettings.appName || 'BBL DM System',
+    });
+    const qr = await generateTotpQrDataUrl(uri);
+    setPending2FASecret(newSecret);
+    setPending2FAQrUrl(qr);
+  };
+
+  const handleConfirm2FASetup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!pending2FASecret) return;
+    const clean = verify2FACodeInput.replace(/\D/g, '');
+    if (clean.length !== 6) {
+      setTwoFAError('Please enter the 6-digit code shown in Google Authenticator.');
+      return;
+    }
+
+    const ok = await verifyTotpCode(pending2FASecret, clean, 1);
+    if (!ok) {
+      setTwoFAError('Code did not match. Please verify the current 6-digit code in Google Authenticator.');
+      return;
+    }
+
+    const saved = await saveUser2FASecret(resolved2FAEmail, pending2FASecret);
+    setTwoFAEnabled(true);
+    setTwoFACloudSynced(saved.savedToCloud);
+    setPending2FASecret('');
+    setPending2FAQrUrl('');
+    setVerify2FACodeInput('');
+    setTwoFAError('');
+    showToast(
+      saved.savedToCloud
+        ? 'Google Authenticator 2FA activated and synced to Supabase!'
+        : 'Google Authenticator 2FA activated!'
+    );
+  };
+
+  const handleReset2FA = () => {
+    askConfirmation(
+      'Reset Google Authenticator (2FA)',
+      `Are you sure you want to reset 2FA for "${resolved2FAEmail}"? On the next login, a new QR code will be required.`,
+      async () => {
+        const res = await disableUser2FA(resolved2FAEmail);
+        setTwoFAEnabled(false);
+        setTwoFACloudSynced(res.savedToCloud);
+        setPending2FASecret('');
+        setPending2FAQrUrl('');
+        setVerify2FACodeInput('');
+        showToast('Google Authenticator 2FA has been reset.');
+      }
+    );
+  };
 
   // Confirm Modal state
   const [confirmConfig, setConfirmConfig] = useState<{
@@ -1526,6 +1627,188 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
             </div>
           </div>
         </div>
+      </div>
+
+      {/* SECTION 0.5: GOOGLE AUTHENTICATOR (2FA) SECURITY */}
+      <div className="bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-5 shadow-xs">
+        <div className="border-b border-slate-200 dark:border-slate-800/80 pb-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-center space-x-2.5">
+            <div className="p-2 bg-emerald-50 dark:bg-emerald-950/50 text-emerald-600 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-800/60 rounded-lg">
+              <ShieldCheck className="w-5 h-5" />
+            </div>
+            <div>
+              <h3 className="text-sm font-bold text-slate-900 dark:text-white uppercase tracking-wider flex items-center gap-2">
+                Google Authenticator (2FA) Security
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Require a 6-digit Google Authenticator verification code after email & password sign in.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 self-start sm:self-auto">
+            <span className="text-[11px] font-mono px-2.5 py-1 rounded bg-slate-100 dark:bg-slate-900 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-800">
+              {resolved2FAEmail}
+            </span>
+            <span
+              className={`text-[11px] font-bold px-2.5 py-1 rounded border ${
+                isLoading2FA
+                  ? 'bg-slate-100 text-slate-500 border-slate-200 dark:bg-slate-900 dark:text-slate-400 dark:border-slate-800'
+                  : twoFAEnabled
+                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/60 dark:text-emerald-300 dark:border-emerald-800'
+                  : 'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/60 dark:text-amber-300 dark:border-amber-800'
+              }`}
+            >
+              {isLoading2FA ? 'Checking...' : twoFAEnabled ? '2FA Active' : 'Setup Pending'}
+            </span>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-3 bg-slate-50 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-800 rounded-xl p-4 text-xs">
+          <div className="space-y-1">
+            <p className="font-semibold text-slate-800 dark:text-slate-200">
+              {twoFAEnabled
+                ? 'Google Authenticator is linked to this account.'
+                : 'Google Authenticator will be linked on next login or you can link it right now below.'}
+            </p>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+              {twoFACloudSynced
+                ? 'Synced with Supabase database (works across all browsers & devices).'
+                : 'To sync across multiple devices, ensure `totp_secret` and `totp_enabled` columns exist in Supabase `user_credentials`.'}
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={handleStart2FASetup}
+              className="px-3.5 py-2 bg-indigo-600 hover:bg-indigo-500 text-white font-bold rounded-lg text-xs cursor-pointer transition flex items-center gap-1.5 shadow-xs"
+            >
+              <Smartphone className="w-3.5 h-3.5" />
+              <span>{twoFAEnabled ? 'Link New Phone / QR' : 'Setup QR Code Now'}</span>
+            </button>
+
+            {twoFAEnabled && (
+              <button
+                type="button"
+                onClick={handleReset2FA}
+                className="px-3 py-2 bg-rose-50 hover:bg-rose-100 dark:bg-rose-950/50 dark:hover:bg-rose-900/60 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800 font-semibold rounded-lg text-xs cursor-pointer transition flex items-center gap-1.5"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>Reset 2FA</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        {pending2FASecret && pending2FAQrUrl && (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-6 bg-slate-50 dark:bg-slate-900 border border-indigo-200 dark:border-indigo-800/60 rounded-xl p-5 text-xs">
+            <div className="flex flex-col items-center justify-center space-y-3">
+              <div className="p-3 bg-white rounded-xl border border-slate-200 shadow-sm">
+                <img
+                  src={pending2FAQrUrl}
+                  alt="Google Authenticator Setup QR"
+                  className="w-44 h-44 block"
+                />
+              </div>
+              <div className="w-full max-w-xs space-y-1">
+                <div className="flex items-center justify-between text-[10px] font-bold uppercase text-slate-500 dark:text-slate-400">
+                  <span className="flex items-center gap-1">
+                    <KeyRound className="w-3 h-3 text-indigo-500" /> Manual Key
+                  </span>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        await navigator.clipboard.writeText(pending2FASecret);
+                        setCopied2FASecret(true);
+                        setTimeout(() => setCopied2FASecret(false), 2000);
+                      } catch {
+                        // ignore
+                      }
+                    }}
+                    className="inline-flex items-center gap-1 text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer normal-case"
+                  >
+                    {copied2FASecret ? (
+                      <>
+                        <Check className="w-3 h-3 text-emerald-500" /> Copied
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3 h-3" /> Copy
+                      </>
+                    )}
+                  </button>
+                </div>
+                <div className="bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg px-2.5 py-1.5 font-mono text-[11px] text-center text-slate-800 dark:text-emerald-300 select-all break-all">
+                  {formatTotpSecretForDisplay(pending2FASecret)}
+                </div>
+              </div>
+            </div>
+
+            <form onSubmit={handleConfirm2FASetup} className="flex flex-col justify-center space-y-4">
+              <div className="space-y-1">
+                <h4 className="font-bold text-slate-900 dark:text-white text-sm">
+                  Verify Google Authenticator Code
+                </h4>
+                <p className="text-slate-600 dark:text-slate-400 leading-relaxed">
+                  1. Open <strong>Google Authenticator</strong> app on your mobile.
+                  <br />
+                  2. Tap <strong>+</strong> and scan this QR code (or enter the manual key).
+                  <br />
+                  3. Enter the 6-digit code generated on your phone to save & activate.
+                </p>
+              </div>
+
+              {twoFAError && (
+                <div className="p-2.5 rounded-lg bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300 text-[11px] font-medium">
+                  {twoFAError}
+                </div>
+              )}
+
+              <div>
+                <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-600 dark:text-slate-400 mb-1.5">
+                  6-Digit Code
+                </label>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  maxLength={6}
+                  value={verify2FACodeInput}
+                  onChange={(e) => {
+                    setVerify2FACodeInput(e.target.value.replace(/\D/g, '').slice(0, 6));
+                    if (twoFAError) setTwoFAError('');
+                  }}
+                  placeholder="000000"
+                  className="w-full bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-3 py-2.5 text-center font-mono text-xl font-bold tracking-[0.4em] text-slate-900 dark:text-white focus:outline-none focus:border-emerald-500"
+                />
+              </div>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="submit"
+                  disabled={verify2FACodeInput.length !== 6}
+                  className="flex-1 py-2.5 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-bold rounded-lg text-xs cursor-pointer transition flex items-center justify-center gap-1.5"
+                >
+                  <ShieldCheck className="w-4 h-4" />
+                  <span>Verify & Activate</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPending2FASecret('');
+                    setPending2FAQrUrl('');
+                    setVerify2FACodeInput('');
+                    setTwoFAError('');
+                  }}
+                  className="px-3.5 py-2.5 bg-slate-200 hover:bg-slate-300 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 font-semibold rounded-lg text-xs cursor-pointer transition"
+                >
+                  Cancel
+                </button>
+              </div>
+            </form>
+          </div>
+        )}
       </div>
 
       {/* SECTION 1: MIS TREE & CATEGORIES MANAGER (+ Category) */}

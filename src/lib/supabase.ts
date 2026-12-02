@@ -33,9 +33,11 @@ export const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 export interface DbUserCredential {
   id?: string;
   email: string;
-  password: string;
+  password?: string;
   role?: string;
   full_name?: string;
+  totp_secret?: string | null;
+  totp_enabled?: boolean;
 }
 
 // -------------------------------------------------------------
@@ -950,42 +952,236 @@ export async function saveSupabaseSystemOptions(options: SystemOptions): Promise
 // -------------------------------------------------------------
 // USER CREDENTIALS & AUTH
 // -------------------------------------------------------------
+const LOCAL_2FA_PREFIX = 'bbl_dm_2fa_';
+
+function getLocal2FAKey(email: string): string {
+  return `${LOCAL_2FA_PREFIX}${email.trim().toLowerCase()}`;
+}
+
+function getLocalUser2FA(email: string): { totpEnabled: boolean; totpSecret: string | null } {
+  if (typeof window === 'undefined' || !email.trim()) {
+    return { totpEnabled: false, totpSecret: null };
+  }
+  try {
+    const raw = localStorage.getItem(getLocal2FAKey(email));
+    if (!raw) return { totpEnabled: false, totpSecret: null };
+    const parsed = JSON.parse(raw);
+    if (parsed && parsed.totpEnabled && typeof parsed.totpSecret === 'string' && parsed.totpSecret) {
+      return { totpEnabled: true, totpSecret: parsed.totpSecret };
+    }
+    return { totpEnabled: false, totpSecret: null };
+  } catch {
+    return { totpEnabled: false, totpSecret: null };
+  }
+}
+
+function setLocalUser2FA(email: string, totpSecret: string): void {
+  if (typeof window === 'undefined' || !email.trim()) return;
+  try {
+    localStorage.setItem(
+      getLocal2FAKey(email),
+      JSON.stringify({ totpEnabled: true, totpSecret })
+    );
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function clearLocalUser2FA(email: string): void {
+  if (typeof window === 'undefined' || !email.trim()) return;
+  try {
+    localStorage.removeItem(getLocal2FAKey(email));
+  } catch {
+    // Ignore
+  }
+}
+
+export interface VerifyCredentialsResult {
+  success: boolean;
+  message?: string;
+  email?: string;
+  role?: string;
+  totpEnabled?: boolean;
+  totpSecret?: string | null;
+}
+
 export async function verifySupabaseCredentials(
   emailInput: string,
   passwordInput: string
-): Promise<{ success: boolean; message?: string; role?: string }> {
+): Promise<VerifyCredentialsResult> {
+  const cleanEmail = emailInput.trim();
   try {
     const { data, error } = await supabase
       .from('user_credentials')
-      .select('*')
-      .eq('email', emailInput.trim())
-      .single();
+      .select('email, password, role, totp_secret, totp_enabled')
+      .eq('email', cleanEmail)
+      .maybeSingle();
 
-    if (error || !data) {
+    // Retry without TOTP columns if the database table hasn't added them yet
+    let userRow: any = data;
+    let hasTotpColumns = true;
+
+    if (error) {
+      hasTotpColumns = false;
+      const fallbackRes = await supabase
+        .from('user_credentials')
+        .select('email, password, role')
+        .eq('email', cleanEmail)
+        .maybeSingle();
+      userRow = fallbackRes.data;
+    }
+
+    if (!userRow) {
       // Fallback if table is empty or not yet seeded
-      if (
-        emailInput.trim() === 'admin@local.com' &&
-        passwordInput === 'admin123'
-      ) {
-        return { success: true, role: 'admin' };
+      if (cleanEmail === 'admin@local.com' && passwordInput === 'admin123') {
+        const local2fa = getLocalUser2FA(cleanEmail);
+        return {
+          success: true,
+          email: cleanEmail,
+          role: 'admin',
+          totpEnabled: local2fa.totpEnabled,
+          totpSecret: local2fa.totpSecret,
+        };
       }
       return { success: false, message: 'Invalid email or user not found in database.' };
     }
 
-    if (data.password === passwordInput) {
-      return { success: true, role: data.role || 'admin' };
-    } else {
-      return { success: false, message: 'Incorrect password. Please try again.' };
+    if (userRow.password === passwordInput) {
+      const resolvedEmail = (userRow.email || cleanEmail).trim();
+      if (hasTotpColumns && 'totp_enabled' in userRow) {
+        const enabled = Boolean(userRow.totp_enabled && userRow.totp_secret);
+        const secret = enabled ? String(userRow.totp_secret) : null;
+        if (enabled && secret) {
+          setLocalUser2FA(resolvedEmail, secret);
+        } else {
+          clearLocalUser2FA(resolvedEmail);
+        }
+        return {
+          success: true,
+          email: resolvedEmail,
+          role: userRow.role || 'admin',
+          totpEnabled: enabled,
+          totpSecret: secret,
+        };
+      }
+
+      const local2fa = getLocalUser2FA(resolvedEmail);
+      return {
+        success: true,
+        email: resolvedEmail,
+        role: userRow.role || 'admin',
+        totpEnabled: local2fa.totpEnabled,
+        totpSecret: local2fa.totpSecret,
+      };
     }
-  } catch (err) {
-    console.warn('Supabase verifyCredentials catch error:', err);
-    if (
-      emailInput.trim() === 'admin@local.com' &&
-      passwordInput === 'admin123'
-    ) {
-      return { success: true, role: 'admin' };
+
+    return { success: false, message: 'Incorrect password. Please try again.' };
+  } catch {
+    if (cleanEmail === 'admin@local.com' && passwordInput === 'admin123') {
+      const local2fa = getLocalUser2FA(cleanEmail);
+      return {
+        success: true,
+        email: cleanEmail,
+        role: 'admin',
+        totpEnabled: local2fa.totpEnabled,
+        totpSecret: local2fa.totpSecret,
+      };
     }
     return { success: false, message: 'Connection error during authentication.' };
+  }
+}
+
+export async function fetchUser2FAStatus(
+  email: string
+): Promise<{ totpEnabled: boolean; totpSecret: string | null; syncedFromCloud: boolean }> {
+  const cleanEmail = email.trim();
+  if (!cleanEmail) {
+    return { totpEnabled: false, totpSecret: null, syncedFromCloud: false };
+  }
+
+  try {
+    const { data, error } = await supabase
+      .from('user_credentials')
+      .select('totp_secret, totp_enabled')
+      .eq('email', cleanEmail)
+      .maybeSingle();
+
+    if (!error && data && 'totp_enabled' in data) {
+      const enabled = Boolean(data.totp_enabled && data.totp_secret);
+      const secret = enabled ? String(data.totp_secret) : null;
+      if (enabled && secret) {
+        setLocalUser2FA(cleanEmail, secret);
+      } else {
+        clearLocalUser2FA(cleanEmail);
+      }
+      return { totpEnabled: enabled, totpSecret: secret, syncedFromCloud: true };
+    }
+  } catch {
+    // Fallback to local
+  }
+
+  const local = getLocalUser2FA(cleanEmail);
+  return { ...local, syncedFromCloud: false };
+}
+
+export async function saveUser2FASecret(
+  email: string,
+  totpSecret: string
+): Promise<{ success: boolean; savedToCloud: boolean }> {
+  const cleanEmail = email.trim();
+  if (!cleanEmail || !totpSecret.trim()) {
+    return { success: false, savedToCloud: false };
+  }
+
+  setLocalUser2FA(cleanEmail, totpSecret.trim());
+
+  try {
+    const { data, error } = await supabase
+      .from('user_credentials')
+      .update({
+        totp_secret: totpSecret.trim(),
+        totp_enabled: true,
+      })
+      .eq('email', cleanEmail)
+      .select('email');
+
+    if (!error && Array.isArray(data) && data.length > 0) {
+      return { success: true, savedToCloud: true };
+    }
+
+    return { success: true, savedToCloud: false };
+  } catch {
+    return { success: true, savedToCloud: false };
+  }
+}
+
+export async function disableUser2FA(
+  email: string
+): Promise<{ success: boolean; savedToCloud: boolean }> {
+  const cleanEmail = email.trim();
+  if (!cleanEmail) {
+    return { success: false, savedToCloud: false };
+  }
+
+  clearLocalUser2FA(cleanEmail);
+
+  try {
+    const { data, error } = await supabase
+      .from('user_credentials')
+      .update({
+        totp_secret: null,
+        totp_enabled: false,
+      })
+      .eq('email', cleanEmail)
+      .select('email');
+
+    if (!error && Array.isArray(data) && data.length > 0) {
+      return { success: true, savedToCloud: true };
+    }
+
+    return { success: true, savedToCloud: false };
+  } catch {
+    return { success: true, savedToCloud: false };
   }
 }
 
@@ -993,7 +1189,7 @@ export async function fetchAllUserCredentials(): Promise<DbUserCredential[]> {
   try {
     const { data, error } = await supabase
       .from('user_credentials')
-      .select('*')
+      .select('id, email, role, full_name, totp_enabled')
       .order('created_at', { ascending: true });
 
     if (error || !data) return [];

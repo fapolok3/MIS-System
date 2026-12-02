@@ -299,8 +299,23 @@ const hasStoredAuthSession = (): boolean => {
   }
 };
 
+const getStoredAuthEmail = (): string => {
+  if (typeof window === 'undefined') return '';
+  try {
+    const raw =
+      localStorage.getItem(AUTH_SESSION_STORAGE_KEY) ||
+      sessionStorage.getItem(AUTH_SESSION_STORAGE_KEY);
+    if (!raw) return '';
+    const parsed = JSON.parse(raw);
+    return typeof parsed?.email === 'string' ? parsed.email : '';
+  } catch {
+    return '';
+  }
+};
+
 export default function App() {
   const [isLoggedIn, setIsLoggedIn] = useState<boolean>(() => hasStoredAuthSession());
+  const [currentUserEmail, setCurrentUserEmail] = useState<string>(() => getStoredAuthEmail());
   const [isSidebarOpen, setIsSidebarOpen] = useState(true);
   const [activeTab, setActiveTab] = useState<TabType>(() => {
     if (typeof window !== 'undefined') {
@@ -2280,6 +2295,7 @@ export default function App() {
         console.warn('Auth session storage error', e);
       }
     }
+    setCurrentUserEmail(authInfo?.email || 'admin@local.com');
     setIsLoggedIn(true);
   };
 
@@ -2293,6 +2309,7 @@ export default function App() {
       }
     }
     removeCurrentLiveSession();
+    setCurrentUserEmail('');
     setIsLoggedIn(false);
   };
 
@@ -2582,6 +2599,7 @@ export default function App() {
               onToggleModule={handleToggleModule}
               onSaveHiddenModules={handleSaveHiddenModules}
               onResetModules={handleResetModules}
+              currentUserEmail={currentUserEmail}
             />
           )}
         </main>

@@ -90,6 +90,8 @@ CREATE TABLE IF NOT EXISTS public.user_credentials (
   password TEXT NOT NULL,
   role TEXT DEFAULT 'admin',
   full_name TEXT,
+  totp_secret TEXT DEFAULT NULL,
+  totp_enabled BOOLEAN DEFAULT false,
   created_at TIMESTAMPTZ DEFAULT NOW()
 );
 
