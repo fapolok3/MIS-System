@@ -954,10 +954,12 @@ export async function saveSupabaseSystemOptions(options: SystemOptions): Promise
 // -------------------------------------------------------------
 const LOCAL_2FA_PREFIX = 'bbl_dm_2fa_';
 const USER_2FA_REGISTRY_ID = 'user_2fa_registry';
+const CURRENT_2FA_EPOCH = 2;
 
 interface Cloud2FAEntry {
   totpEnabled: boolean;
   totpSecret: string | null;
+  setupVersion?: number;
   updatedAt?: string;
 }
 
@@ -973,7 +975,13 @@ function getLocalUser2FA(email: string): { totpEnabled: boolean; totpSecret: str
     const raw = localStorage.getItem(getLocal2FAKey(email));
     if (!raw) return { totpEnabled: false, totpSecret: null };
     const parsed = JSON.parse(raw);
-    if (parsed && parsed.totpEnabled && typeof parsed.totpSecret === 'string' && parsed.totpSecret) {
+    if (
+      parsed &&
+      parsed.setupVersion === CURRENT_2FA_EPOCH &&
+      parsed.totpEnabled &&
+      typeof parsed.totpSecret === 'string' &&
+      parsed.totpSecret
+    ) {
       return { totpEnabled: true, totpSecret: parsed.totpSecret };
     }
     return { totpEnabled: false, totpSecret: null };
@@ -987,7 +995,11 @@ function setLocalUser2FA(email: string, totpSecret: string): void {
   try {
     localStorage.setItem(
       getLocal2FAKey(email),
-      JSON.stringify({ totpEnabled: true, totpSecret })
+      JSON.stringify({
+        totpEnabled: true,
+        totpSecret,
+        setupVersion: CURRENT_2FA_EPOCH,
+      })
     );
   } catch {
     // Ignore storage quota errors
@@ -1066,42 +1078,51 @@ async function resolveUser2FAFromCloudOrLocal(
   const cleanEmail = email.trim();
   const emailKey = cleanEmail.toLowerCase();
 
-  // 1. Authoritative check: user_credentials columns (if populated)
-  if (userRow && 'totp_enabled' in userRow && userRow.totp_enabled && userRow.totp_secret) {
-    const secret = String(userRow.totp_secret);
-    setLocalUser2FA(cleanEmail, secret);
-    return { totpEnabled: true, totpSecret: secret, syncedFromCloud: true };
-  }
-
-  // 2. Resilient cloud check: system_options user_2fa_registry (works on all laptops without SQL alteration)
+  // 1. Primary cloud check: system_options user_2fa_registry (shared across all devices)
   const registry = await fetchCloud2FARegistry();
   if (registry.ok) {
     const entry = registry.map[emailKey];
-    if (entry) {
+    if (entry && entry.setupVersion === CURRENT_2FA_EPOCH) {
       if (entry.totpEnabled && entry.totpSecret) {
         setLocalUser2FA(cleanEmail, entry.totpSecret);
         return { totpEnabled: true, totpSecret: entry.totpSecret, syncedFromCloud: true };
       }
-      // Explicitly reset in cloud
+      // Explicitly reset/pending in current epoch
       clearLocalUser2FA(cleanEmail);
       return { totpEnabled: false, totpSecret: null, syncedFromCloud: true };
     }
+
+    // Legacy v1 entry or not yet initialized in v2 -> allow 1-time QR setup on first device
+    const localV2 = getLocalUser2FA(cleanEmail);
+    if (localV2.totpEnabled && localV2.totpSecret) {
+      upsertCloud2FARegistryEntry(cleanEmail, {
+        totpEnabled: true,
+        totpSecret: localV2.totpSecret,
+        setupVersion: CURRENT_2FA_EPOCH,
+        updatedAt: new Date().toISOString(),
+      }).catch(() => {});
+      return { totpEnabled: true, totpSecret: localV2.totpSecret, syncedFromCloud: true };
+    }
+
+    clearLocalUser2FA(cleanEmail);
+    return { totpEnabled: false, totpSecret: null, syncedFromCloud: true };
   }
 
-  // 3. Local fallback (and if present, auto-sync to cloud so other laptops inherit it)
+  // 2. Fallback when cloud registry table is unreachable: check local v2 or user_credentials
   const local = getLocalUser2FA(cleanEmail);
-  if (local.totpEnabled && local.totpSecret && registry.ok) {
-    upsertCloud2FARegistryEntry(cleanEmail, {
-      totpEnabled: true,
-      totpSecret: local.totpSecret,
-      updatedAt: new Date().toISOString(),
-    }).catch(() => {});
+  if (local.totpEnabled && local.totpSecret) {
+    return { totpEnabled: true, totpSecret: local.totpSecret, syncedFromCloud: false };
+  }
+
+  if (userRow && 'totp_enabled' in userRow && userRow.totp_enabled && userRow.totp_secret) {
+    const secret = String(userRow.totp_secret);
+    return { totpEnabled: true, totpSecret: secret, syncedFromCloud: false };
   }
 
   return {
-    totpEnabled: local.totpEnabled,
-    totpSecret: local.totpSecret,
-    syncedFromCloud: registry.ok,
+    totpEnabled: false,
+    totpSecret: null,
+    syncedFromCloud: false,
   };
 }
 
@@ -1223,7 +1244,7 @@ export async function syncLocal2FAToCloudIfMissing(email: string): Promise<void>
   if (!registry.ok) return;
 
   const existing = registry.map[cleanEmail.toLowerCase()];
-  if (!existing) {
+  if (!existing || existing.setupVersion !== CURRENT_2FA_EPOCH) {
     await saveUser2FASecret(cleanEmail, local.totpSecret);
   }
 }
@@ -1244,6 +1265,7 @@ export async function saveUser2FASecret(
     upsertCloud2FARegistryEntry(cleanEmail, {
       totpEnabled: true,
       totpSecret: cleanSecret,
+      setupVersion: CURRENT_2FA_EPOCH,
       updatedAt: new Date().toISOString(),
     }),
     (async () => {
@@ -1283,6 +1305,7 @@ export async function disableUser2FA(
     upsertCloud2FARegistryEntry(cleanEmail, {
       totpEnabled: false,
       totpSecret: null,
+      setupVersion: CURRENT_2FA_EPOCH,
       updatedAt: new Date().toISOString(),
     }),
     (async () => {

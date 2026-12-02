@@ -459,6 +459,9 @@ export const LoginModal: React.FC<LoginModalProps> = ({
                     <div className="bg-slate-950/90 border border-slate-700 rounded-lg px-2.5 py-1.5 text-[11px] font-mono text-emerald-300 tracking-wider text-center select-all break-all">
                       {formatTotpSecretForDisplay(pendingAuth.secret)}
                     </div>
+                    <p className="text-[10px] text-amber-300/90 mt-1.5 text-center">
+                      Save this key safely — this QR setup appears once; all devices will ask for OTP only afterward.
+                    </p>
                   </div>
                 </div>
               )}
